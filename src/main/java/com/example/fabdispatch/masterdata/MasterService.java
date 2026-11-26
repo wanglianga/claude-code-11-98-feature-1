@@ -8,6 +8,7 @@ import com.example.fabdispatch.domain.Lot;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -126,7 +127,11 @@ public class MasterService {
             OffsetDateTime readyAt,
             OffsetDateTime prevActualEndAt,
             Integer waitLimitMinutes,
-            String stepName
+            String stepName,
+            // 厚度返工特性：建批次时可直接带出来料/当前厚度（thickness 为两者的便捷别名）
+            BigDecimal thickness,
+            BigDecimal initialThickness,
+            BigDecimal latestThickness
     ) {
     }
 
@@ -186,10 +191,16 @@ public class MasterService {
         }
 
         String lotNo = nz(req.lotNo(), ids.next("LOT"));
+        BigDecimal latestThk = req.latestThickness() != null ? req.latestThickness()
+                : (req.thickness() != null ? req.thickness() : req.initialThickness());
+        BigDecimal initialThk = req.initialThickness() != null ? req.initialThickness()
+                : (req.thickness() != null ? req.thickness() : latestThk);
         Long lotId = dao.jdbc().queryForObject(
                 "INSERT INTO lot(lot_no, order_id, route_id, wafer_count, current_step_seq, " +
-                        "prev_actual_end_at, wait_limit_minutes) VALUES (?,?,?,?,?,?,?) RETURNING id",
-                Long.class, lotNo, orderId, routeId, req.waferCount(), stepSeq, ready, wait);
+                        "prev_actual_end_at, wait_limit_minutes, initial_thickness, latest_thickness) " +
+                        "VALUES (?,?,?,?,?,?,?,?,?) RETURNING id",
+                Long.class, lotNo, orderId, routeId, req.waferCount(), stepSeq, ready, wait,
+                initialThk, latestThk);
 
         var stepRows = dao.jdbc().queryForList(
                 "SELECT step_code, step_name FROM route_step WHERE route_id=? AND seq=?", routeId, stepSeq);

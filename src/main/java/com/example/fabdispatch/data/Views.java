@@ -31,6 +31,16 @@ public final class Views {
         m.put("reworkCount", lot.reworkCount());
         m.put("completedAt", lot.completedAt());
 
+        // 厚度返工特性：在标准批次 DTO 上同步暴露厚度（thickness 为最新厚度别名）
+        var thkRows = dao.jdbc().queryForList(
+                "SELECT initial_thickness, latest_thickness FROM lot WHERE id=?", lot.id());
+        if (!thkRows.isEmpty()) {
+            var t = thkRows.get(0);
+            m.put("initialThickness", t.get("initial_thickness"));
+            m.put("latestThickness", t.get("latest_thickness"));
+            m.put("thickness", t.get("latest_thickness"));
+        }
+
         if (lot.routeId() != null) {
             dao.findStep(lot.routeId(), lot.currentStepSeq()).ifPresent(s -> {
                 m.put("stepCode", s.stepCode());

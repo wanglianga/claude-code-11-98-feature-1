@@ -5,6 +5,15 @@
 并处理维护窗、质量冻结 / 炉内暂停 / 处置、人工改排、并发争抢、回执重传、
 跨日等候窗口与异常待办。
 
+**本次新增（feature-1）厚度超规晶圆批次的“有限返工授权”闭环**：返工申请 →
+工艺工程师授权（可一次预批带中间复测 / 停止条件 / 资源预留的多步计划，也可只批当前一次）
+→ 临时路由与机台按授权次数消费 → 每次加工后强制接收新的厚度复测 →
+质量员结论“放行 / 继续 / 报废”。硬工艺规则：合格厚度 **90~100**，返工配方仅去除 **3 / 5**，
+每批终身最多返工 **2 次**、累计**实际**去除 **≤12**；合格后不得再减薄，预批也不能跳过中间复测。
+原订单在返工期间停在 `REWORK_PROCESSING`，全部通过后回到**被中断工序的正确后继**，
+失败 / 报废则保留在**质量处置队列**。次数与去除量按批次全寿命累计，重建返工申请不会清零。
+详见[第 9 节](#9-厚度超规有限返工feature-1-新增)。
+
 技术栈：**Java 21 字节码 / JDK 25 实测运行、Spring Boot 3.5、Spring JDBC、PostgreSQL 14+（开发实测 18.1）、springdoc-openapi 2.8**。
 纯后端 API + 一个零构建的设备模拟单页；OpenAPI 3 文档与 Swagger UI 齐备。
 
@@ -70,8 +79,9 @@ PGPASSWORD=ccdev /opt/postgresql-18/bin/psql -h 127.0.0.1 -U ccdev -d ccdev \
 | --- | --- | --- | --- |
 | 调度员甲 | `scheduler` | `scheduler123` | 试排、确认、改排、取消、维护窗 |
 | 调度员乙（争抢同一炉时段用） | `scheduler2` | `scheduler123` | 同上 |
-| 机台操作端 | `operator` | `operator123` | 领取、开工 / 完工回执、维护状态 |
-| 质量人员 | `quality` | `quality123` | 冻结、炉内暂停、处置、待办处理 |
+| 机台操作端 | `operator` | `operator123` | 领取、开工 / 完工回执、维护状态、返工步开工/完工 |
+| 质量人员 | `quality` | `quality123` | 冻结、炉内暂停、处置、返工复测接收与放行/继续/报废结论、待办处理 |
+| 工艺工程师（本次新增） | `engineer` | `engineer123` | 厚度返工授权（预批计划 / 单次）、撤销尚未开工的返工步骤 |
 | 管理员 | `admin` | `admin123` | 全部接口 + 建炉管等主数据 |
 
 登录：
@@ -229,6 +239,15 @@ A 仍在 09:00 单独开，B′ 排在 09:20 第二炉。端到端脚本含该�
 | | `POST /api/equipment/runs/{runNo}/complete` | EQUIPMENT/ADMIN |
 | 质量 | `POST /api/quality/lots/{lotNo}/freeze`、`.../pause` | QUALITY/ADMIN |
 | | `POST /api/quality/holds/{holdNo}/disposition`、`GET /api/quality/holds` | QUALITY/ADMIN / 登录 |
+| 厚度返工 | `POST /api/rework/requests`、`POST /api/rework/lots/{lotNo}/requests` | QUALITY/ENGINEER/SCHEDULER/ADMIN |
+| | `POST /api/rework/requests/{caseNo}/authorizations`（预批 PLAN / 单次 SINGLE） | ENGINEER/ADMIN |
+| | `POST /api/rework/steps/{stepNo}/start`、`.../complete` | EQUIPMENT/ADMIN |
+| | `POST /api/rework/steps/{stepNo}/measurements`、`POST /api/rework/retests` | QUALITY/EQUIPMENT/ADMIN |
+| | `POST /api/rework/cases/{caseNo}/conclusions`（RELEASE/CONTINUE/SCRAP） | QUALITY/ADMIN |
+| | `POST /api/rework/steps/{stepNo}/cancel`、`GET /api/rework/cases/{caseNo}/temp-route` | ENGINEER/ADMIN / 登录 |
+| | `GET /api/rework/cases/{caseNo}`、`/api/rework/lots/{lotNo}/ledger` | 登录 |
+| | `GET /api/rework/disposition-queue`、`POST .../disposition-queue/{dqNo}/resolve` | 登录 / QUALITY/ADMIN |
+| | 质量/设备域别名：`/api/quality/rework-requests`、`/api/quality/retests`、`/api/quality/rework-cases/...`、`/api/quality/disposition-queue`、`/api/equipment/rework-steps/...` | 同上 |
 | 维护 | `GET/POST /api/maintenances`、`POST /api/maintenances/{maintNo}/status` | 登录 / 调度 |
 | 查询 | `GET /api/lots`、`/api/lots/{lotNo}`、`/api/lots/{lotNo}/history` | 登录 |
 | | `GET /api/orders`、`/api/orders/{orderNo}/progress` | 登录 |
@@ -243,24 +262,55 @@ A 仍在 09:00 单独开，B′ 排在 09:20 第二炉。端到端脚本含该�
 
 ## 7. 本地验证方式与真实验证结论
 
-### 一键端到端脚本（64 个断言）
+### 一键端到端脚本：`./verify.sh`（基线 64 + 返工 70 = 134 个断言）
 
-先按“方式 B”启动服务，然后：
+先按“方式 B”启动服务（或 `docker compose up --build`），然后直接：
 
 ```bash
-python3 e2e-verify.py                 # 默认 http://127.0.0.1:8080
-# FAB_BASE=http://其它主机:8080 python3 e2e-verify.py
+./verify.sh
+# 等价于依次执行：
+#   python3 e2e-verify.py       # 派工/开炉基线 64 断言
+#   python3 rework-verify.py     # 厚度有限返工 70 断言（本次新增）
 ```
 
-脚本仅用 Python 标准库，可重复执行（每次用时间戳后缀创建独占的新炉管 / 批次）。
-它用双线程 Barrier 制造真并发，并核对 HTTP 状态、错误码、数据库状态与各查询接口。
+也可单独运行返工脚本：
 
-最近一次实际执行（对 `target/fab-dispatch-1.0.0.jar`，JDK 25.0.1，PostgreSQL 18.1）：
+```bash
+python3 rework-verify.py                 # 默认 http://127.0.0.1:8080
+FAB_BASE=http://其它主机:8080 python3 rework-verify.py
+```
+
+两个脚本都仅用 Python 标准库、可重复执行（每次用时间戳后缀创建独占数据）。
+`rework-verify.py` 覆盖：角色边界 401/403、108 预批两次 5→103/98、单次 5 再批 3→100、
+首轮实测 99 立即停止减薄、同一复测重传幂等、相同/异回执的迟到完工消息不重复计数且不推进当前授权、
+工程师撤销未开工步且只释放其 HELD 预留、旧消息不推进新授权、失败返工留处置队列且重建申请不清零、
+三步计划与超 12 去除预算被拒、放行回正确后继 seq=20。
+
+最近一次实际执行（对最新 `target/fab-dispatch-1.0.0.jar`，JDK 25.0.1，PostgreSQL 18.1）：
 
 ```
+$ ./verify.sh
+服务可用：http://127.0.0.1:8080
 断言通过 64，失败 0
-ALL E2E CHECKS PASSED        # 进程退出码 0
+ALL E2E CHECKS PASSED        # e2e-verify.py 退出码 0
+断言通过 70，失败 0
+ALL REWORK CHECKS PASSED     # rework-verify.py 退出码 0；verify.sh 总退出码 0
 ```
+
+此外还做了两项真实验证：
+
+- **全新空库（等价 docker 首次启动）**：另建空库 `fabfresh`，用 Compose 同款环境变量
+  `FAB_DB_URL=jdbc:postgresql://127.0.0.1:5432/fabfresh FAB_DB_USER=ccdev FAB_DB_PASSWORD=ccdev SERVER_PORT=8081`
+  启动 jar，`schema.sql` 全量建表 + 两个 Seeder 正常（修复了“特性 Seeder 先建工程师账号导致基础 Seeder 跳过”的顺序问题），
+  对 `http://127.0.0.1:8081` 跑 `FAB_BASE=... ./verify.sh` 同样 **64 + 70 全部通过**。
+- **嵌套/别名联调**：`{"data":{...}}` 嵌套请求体、`/api/quality/lots/.../rework-requests`、
+  `/api/quality/rework-cases/...`、`/api/equipment/rework-steps/...`、`/api/quality/disposition-queue`
+  等别名路径均实测可用。
+
+> 说明：当前开发容器内没有 docker 守护进程（`docker` 不可用），因此**未在本容器实际执行 `docker compose build/up`**；
+> 但 Dockerfile 为标准 `maven:3.9-eclipse-temurin-21` 构建 + `eclipse-temurin:21-jre` 运行，
+> 新增代码不引入任何新依赖/新中间件，且已用“全新空 PostgreSQL 库 + 相同 `FAB_DB_*` 环境变量 + 打包 jar”
+> 完整验证了容器启动时会发生的建表、种子与接口流程。
 
 实际观察到的关键证据（单号每次运行变化）：
 
@@ -310,7 +360,9 @@ ALL E2E CHECKS PASSED        # 进程退出码 0
 .
 ├── pom.xml
 ├── Dockerfile / docker-compose.yml / settings-docker.xml
-├── e2e-verify.py                 # 64 断言端到端验证（零三方依赖）
+├── e2e-verify.py                 # 派工/开炉基线 64 断言端到端验证（零三方依赖）
+├── rework-verify.py              # 厚度有限返工 70 断言端到端验证（本次新增，零三方依赖）
+├── verify.sh                     # 依次运行上述两套验证
 └── src/main/
     ├── resources/
     │   ├── application.yml
@@ -327,7 +379,136 @@ ALL E2E CHECKS PASSED        # 进程退出码 0
         ├── scheduling/           # 合炉规划器、试排/确认/改排/取消
         ├── execution/            # 领取/开工/完工回执与路由推进
         ├── quality/              # 冻结/暂停/处置
+        ├── rework/               # 厚度有限返工：申请/授权计划/临时路由/机台消费/复测/质量结论/处置队列（本次新增）
         ├── maintenance/          # 维护窗
         ├── todo/                 # 异常待办
         └── query/                # 履历/订单进度/占用/看板
 ```
+
+---
+
+## 9. 厚度超规有限返工（feature-1 新增）
+
+为“厚度 >100”的晶圆批次办理**可执行且有终止条件**的有限返工。内置可手动体验的种子批次
+`LOT-RW-108`（订单 `MO-RW-THK`、路线 `RT-RW-THK`：seq10 厚度成型 → seq20 光刻 → seq30 刻蚀，
+初始厚度 108，被中断工序 seq10 的正确后继是 **seq20**）。也可用 `rework-verify.py` 的独占新数据。
+
+### 9.1 虚构工艺硬规则（服务端强制，不依赖前端）
+
+| 规则 | 取值 | 违反时的错误码（HTTP 409/400） |
+| --- | --- | --- |
+| 合格厚度区间（含边界） | `90 ≤ t ≤ 100` | 不合格不能 `RELEASE`：`THICKNESS_NOT_QUALIFIED` |
+| 超厚可减薄 | `t > 100` | `t < 90` 过薄无法去除修复：`THICKNESS_BELOW_MIN_SCRAP_REQUIRED` |
+| 返工配方/名义去除量 | 仅 **3（`THK_R3`）/ 5（`THK_R5`）** | `UNSUPPORTED_REWORK_RECIPE` / `REWORK_RECIPE_REQUIRED`（400） |
+| 每批终身最多返工次数 | **2 次**（按实际完工步计） | `REWORK_PASS_LIMIT_EXCEEDED`（授权）/ `REWORK_PASS_LIMIT_REACHED`（继续） |
+| 累计**实际**去除上限 | **12**（实际值由“上次厚度−本次复测”得到） | `REWORK_REMOVAL_BUDGET_EXCEEDED` / `..._LIMIT_REACHED/BREACHED` |
+| 每次加工后必须复测 | 无新测量不能质量结论/不能开下一步 | `MEASUREMENT_REQUIRED` / `PREVIOUS_RETEST_REQUIRED` |
+| 合格即终止 | 已在 90~100 不得再减薄/再授权 | `ALREADY_QUALIFIED` / `REWORK_ALREADY_QUALIFIED` |
+
+次数与去除量是**批次寿命口径**：以 `rework_step` 台账汇总（完工回执非空算一次实际加工，
+`actual_remove` 汇总实际去除），跨多张 `rework_case`/授权累计。**新建返工申请不会清零**；
+对未终结案件重复申请会返回 `200 {duplicate:true, caseNo:原案件}`，报废批次再申请返回
+`409 LOT_SCRAPPED`。`GET /api/rework/lots/{lotNo}/ledger` 是核对该不变量的权威台账。
+
+### 9.2 两种授权模式与资源预留
+
+- **预批有限计划 `PLAN`**：一次给出多步（带中间复测与停止条件），如 `{"mode":"PLAN","removals":[5,5]}`。
+  每个计划步生成一条 `rework_step` 与一条 `HELD` 资源预留；第 1 步 `READY`，其余 `PLANNED`。
+  上一步“完工 → 新复测 → 质量 `CONTINUE`”后，下一步才 `PLANNED→READY`（**预批不能跳过中间复测**）。
+  优点是省掉两次加工间的工程师审批等待；代价是要为尚未使用的步骤预占资源并负责撤销。
+- **单次授权 `SINGLE`**：如 `{"removeUnits":5}`，只生成 1 步/1 条预留。质量 `CONTINUE` 后案件回到
+  `AWAITING_AUTH`，工程师按**最新厚度**决定下一档（3 或 5）再追加授权。资源占用最小，但多一次批准等待。
+
+资源预留状态机 `HELD → IN_USE（开工）→ CONSUMED（完工）`；未开工步骤被撤销或被“合格即停”自动取消时，
+只把仍为 `HELD` 的预留置 `RELEASED`，`IN_USE/CONSUMED` 绝不动。工程师可
+`POST /api/rework/steps/{stepNo}/cancel` 显式撤销 `PLANNED/READY` 步；已开工步撤销返回
+`STEP_ALREADY_STARTED`。
+
+### 9.3 案件状态机与订单路由
+
+```
+REQUESTED ──授权──▶ AUTHORIZED ──机台开工──▶ IN_PROCESS ──完工──▶ PENDING_MEASUREMENT
+     ▲                  │                       │                    │
+     │                  │（预批下一步）           ▼                    ▼
+     └── AWAITING_AUTH ◀┴──── 质量 CONTINUE ◀── 复测入账 PENDING_QA ◀─┘
+              │（单次模式追加授权 / 或撤销余步后改批）
+              └──▶ AUTHORIZED ...
+PENDING_QA ──RELEASE──▶ RELEASED（lot 回 seq(interrupted)+1 = 正确后继，dispatch READY/COMPLETED）
+           ──SCRAP────▶ SCRAPPED（lot SCRAPPED；处置队列项保持 OPEN/outcome=SCRAPPED）
+```
+
+- 申请受理即把 `lot.dispatch_status` 置为新状态 **`REWORK_PROCESSING`**，因此不会出现在
+  `GET /api/lots?dispatchStatus=READY`，不能被常规派工/装炉；同时写一条 `OPEN` 的 `disposition_item`。
+- 放行时把批次置回 `READY` 并将 `current_step_seq` 设为**被中断工序的下一道路线工序**
+  （`dao.nextStep(interruptedSeq)`），按需补一条后继 `ENTERED` 履历；若被中断工序履历仍悬挂为
+  `ENTERED/IN_PROCESS` 则补 `COMPLETED`。没有后继工序则批次 `COMPLETED` 并刷新订单进度。
+- 放行会把处置队列项置 `RESOLVED/outcome=RELEASED`；**报废/失败则队列项保持 `OPEN`**，即“留在处置队列”。
+
+### 9.4 单号与主要表
+
+案件 `RWC…`（返工申请）、授权 `RWA…`、加工步 `RWS…`、预留 `RRV…`、复测 `RTM…`、处置项 `DPQ…`
+（共用 `biz_no_seq`，前缀应用层拼接）。新增表：`rework_recipe`、`rework_resource`、`rework_case`、
+`rework_authorization`、`rework_step`、`rework_reservation`、`rework_measurement`、`disposition_item`，
+并幂等给 `lot` 增加 `initial_thickness/latest_thickness`（见 `schema.sql` 第 9 节）。
+
+### 9.5 两个题目样例（可直接照做；下例用 admin 免切 token，正式权限见表）
+
+```bash
+B=http://127.0.0.1:8080
+TOK=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"engineer","password":"engineer123"}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+
+# 0) 直接用内置 LOT-RW-108（也可 POST /api/rework/lots/<新lot>/requests）
+curl -s -X POST $B/api/rework/lots/LOT-RW-108/requests \
+  -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+  -d '{"entryThickness":108,"reason":"厚度超上限100"}'
+# => caseNo=RWC…, returnStepSeq=20, status=REQUESTED, lot -> REWORK_PROCESSING
+```
+
+**路径 A：预批两次 5（108→103→98，累计实际去除 10）**
+
+```bash
+C=RWC....   # 替换为上一步 caseNo
+curl -s -X POST $B/api/rework/cases/$C/authorize -H "Authorization: Bearer $TOK" \
+  -H 'Content-Type: application/json' -d '{"mode":"PLAN","removals":[5,5]}'
+# 取返回 steps[0].stepNo / steps[1].stepNo，依次：
+#   POST /api/rework/steps/{s1}/start|complete   (operator)
+#   POST /api/rework/steps/{s1}/measurements  {"retestNo":"M1","thickness":103}  (quality)
+#   POST /api/rework/cases/$C/conclusions {"decision":"CONTINUE"}
+#   再对 s2 start|complete，measurements {"thickness":98}
+#   conclusions {"decision":"RELEASE"}
+# => lot.currentStepSeq=20 READY；ledger lifetimeReworkCount=2 cumulativeActualRemoval=10
+```
+
+**路径 B：单次 5 再批 3（108→103→100，累计实际去除 8）**：第一次授权 `{"removeUnits":5}`，
+复测 103 + `CONTINUE` 后案件 `AWAITING_AUTH`，再授权 `{"removeUnits":3}`，复测 **100**（合格边界）
+后 `RELEASE`。同样回 seq20，但材料少去除 2、全程资源“用一条再预占一条”，工程师多一次批准。
+
+### 9.6 边界场景的确定性行为（`rework-verify.py` 已逐条断言）
+
+- **首轮实测 99**：`qualified=true`（实际去除 9），系统立即把其余 `PLANNED/READY` 步置 `CANCELLED`
+  并只释放其 `HELD` 预留（响应字段 `autoCancelledAndReleasedReservations`）；再开被取消步 →
+  `STEP_CANCELLED`，再 `CONTINUE`/再授权 → `ALREADY_QUALIFIED`/`REWORK_ALREADY_QUALIFIED`。
+- **同一复测重传**：相同 `retestNo`（或同一步相同厚度但无单号）返回 `200 {duplicate:true,applied:false}`，
+  只入一条测量、去除量不变；不同复测号用于别的步 → `RETEST_NO_CONFLICT`。
+- **迟到 / 重复完工消息**：相同 `complete_receipt_no` 重传 → `duplicate:true, currentAuthorizationAdvanced:false`；
+  已完工旧步用“新回执号”再报、对已撤销/未开工步报完工 → `409 STALE_REWORK_MESSAGE`，
+  **不推进当前（新）授权的步骤**。返工次数由行锁 + `status='IN_PROGRESS'` 条件更新与
+  `lot.rework_count+1` 在首次完工时恰好增加一次。
+- **工程师撤销未开工步**：仅 `PLANNED/READY` 可撤，只释放该步仍 `HELD` 的预留；已消费预留保持 `CONSUMED`；
+  撤销后无剩余可执行步时案件回 `AWAITING_AUTH`，可按最新厚度改批更小去除量（被撤步计入 `cancelledSteps`
+  但不计返工次数）。
+- **失败返工**：如 108→104→101（两次实际去除 4+3=7，仍 >100 且次数用尽），`CONTINUE` 返回
+  `REWORK_PASS_LIMIT_REACHED`，案件 `continuable=false` 留在 `PENDING_QA` 与 OPEN 处置队列；
+  重建申请得到同一案件（不清零）；质量 `SCRAP` 后批次报废、队列项仍 OPEN/outcome=SCRAPPED；
+  此后再申请 `LOT_SCRAPPED`，台账仍为 2 次 / 去除 7。
+
+### 9.7 接口兼容性说明
+
+请求体统一为 JSON、时间为 ISO-8601；字段同时接受常见别名（如 `entryThickness|thickness|measuredThickness`、
+`decision|verdict`、`retestNo|measurementNo|receiptNo`、`removals|steps|passes+removeUnits`），
+并兼容 `{"data":{...}}` / `{"measurement":{...}}` 嵌套包装。案件/台账响应同时给出
+`caseNo|requestNo|reworkNo`、`lifetimeReworkCount|reworkCount|usedReworkCount`、
+`remainingPasses|remainingReworkCount` 等同义字段，便于不同调用方与脚本核对。
+Swagger UI 的 **“10-厚度有限返工”** 与 **“10b-…兼容路径”** 分组下可直接在线调试全部接口。

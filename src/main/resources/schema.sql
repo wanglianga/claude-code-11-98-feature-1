@@ -134,6 +134,9 @@ CREATE TABLE IF NOT EXISTS lot (
     qual_version         BIGINT       NOT NULL DEFAULT 0,
     open_hold_count      INTEGER      NOT NULL DEFAULT 0,
     rework_count         INTEGER      NOT NULL DEFAULT 0,
+    -- 厚度返工特性：来料/初始厚度与最近一次复测厚度（旧库由下方 ALTER 幂等补列）
+    initial_thickness    NUMERIC(8,2),
+    latest_thickness     NUMERIC(8,2),
     completed_at         TIMESTAMPTZ,
     created_at           TIMESTAMPTZ  NOT NULL DEFAULT now(),
     updated_at           TIMESTAMPTZ  NOT NULL DEFAULT now()
@@ -318,4 +321,173 @@ CREATE TABLE IF NOT EXISTS reschedule_record (
     reason            VARCHAR(500),
     created_by        VARCHAR(128),
     created_at        TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+-- ============================================================================
+-- 厚度超规有限返工（feature-1）
+--   合格厚度 90~100；返工配方仅去除 3 / 5 两个厚度单位；
+--   每批终身最多返工 2 次，累计“实际”去除 <= 12；
+--   每次加工结束必须收到新的厚度复测，未测不能继续；
+--   工程师可预批带中间复测/停止条件的多步计划，也可只批当前一次。
+-- 次数/去除量一律以批次(lot)为寿命累计口径，新建返工申请不清零。
+-- ============================================================================
+
+-- 批次当前/来料厚度（冗余在 lot 上，便于列表与寿命累计查询；旧库幂等加列）
+ALTER TABLE lot ADD COLUMN IF NOT EXISTS initial_thickness NUMERIC(8,2);
+ALTER TABLE lot ADD COLUMN IF NOT EXISTS latest_thickness  NUMERIC(8,2);
+
+-- 厚度返工配方：remove_units 为名义去除量（仅允许 3 / 5）
+CREATE TABLE IF NOT EXISTS rework_recipe (
+    code          VARCHAR(32) PRIMARY KEY,
+    name          VARCHAR(128) NOT NULL,
+    remove_units  NUMERIC(6,2) NOT NULL CHECK (remove_units > 0),
+    enabled       BOOLEAN      NOT NULL DEFAULT TRUE
+);
+
+-- 返工资源（减薄/抛光机台），用于预批计划中“尚未使用步骤”的资源预留与撤销
+CREATE TABLE IF NOT EXISTS rework_resource (
+    id           BIGSERIAL PRIMARY KEY,
+    resource_no  VARCHAR(64) NOT NULL UNIQUE,
+    name         VARCHAR(128),
+    enabled      BOOLEAN     NOT NULL DEFAULT TRUE,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 返工申请 / 返工案件（一次“返工申请”一行；同一批次终身可有多张申请，但额度累计）
+-- status: REQUESTED / AWAITING_AUTH / AUTHORIZED / IN_PROCESS / PENDING_QA
+--         / RELEASED / SCRAPPED
+CREATE TABLE IF NOT EXISTS rework_case (
+    id                     BIGSERIAL PRIMARY KEY,
+    case_no                VARCHAR(64) NOT NULL UNIQUE,
+    lot_id                 BIGINT      NOT NULL REFERENCES lot (id),
+    lot_no                 VARCHAR(64) NOT NULL,
+    -- 被厚度问题中断的工序 seq；放行后回到它的“正确后继”
+    interrupted_step_seq   INTEGER     NOT NULL,
+    return_step_seq        INTEGER,
+    return_step_name       VARCHAR(128),
+    entry_thickness        NUMERIC(8,2) NOT NULL,
+    latest_thickness       NUMERIC(8,2) NOT NULL,
+    status                 VARCHAR(24) NOT NULL DEFAULT 'REQUESTED',
+    close_decision         VARCHAR(16),
+    reason                 VARCHAR(500),
+    requested_by           VARCHAR(128),
+    disposition_no         VARCHAR(64),
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    closed_at              TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_rwcase_lot ON rework_case (lot_id, id);
+CREATE INDEX IF NOT EXISTS idx_rwcase_status ON rework_case (status);
+
+-- 工程师授权：PLAN=一次预批多步（带中间复测/停止条件）；SINGLE=只批当前一次
+CREATE TABLE IF NOT EXISTS rework_authorization (
+    id                    BIGSERIAL PRIMARY KEY,
+    auth_no               VARCHAR(64) NOT NULL UNIQUE,
+    case_id               BIGINT      NOT NULL REFERENCES rework_case (id),
+    lot_id                BIGINT      NOT NULL REFERENCES lot (id),
+    mode                  VARCHAR(16) NOT NULL,
+    seq_no                INTEGER     NOT NULL DEFAULT 1,
+    step_count            INTEGER     NOT NULL,
+    -- 授权时刻的停止条件（默认 2 次 / 12 去除量 / 合格带 90~100）
+    max_passes            INTEGER     NOT NULL DEFAULT 2,
+    max_removal           NUMERIC(6,2) NOT NULL DEFAULT 12,
+    good_min              NUMERIC(6,2) NOT NULL DEFAULT 90,
+    good_max              NUMERIC(6,2) NOT NULL DEFAULT 100,
+    stop_conditions_json  TEXT,
+    -- ACTIVE / FINISHED / CANCELLED / SUPERSEDED
+    status                VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+    engineered_by         VARCHAR(128),
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_rwauth_case ON rework_authorization (case_id, id);
+CREATE INDEX IF NOT EXISTS idx_rwauth_lot ON rework_authorization (lot_id, id);
+
+-- 授权内的单个加工步（机台只能消费这里的一行 = 一次授权加工次数）
+-- status: READY / PLANNED / IN_PROGRESS / COMPLETED / MEASURED
+--         / CONTINUED / RELEASED / CANCELLED
+CREATE TABLE IF NOT EXISTS rework_step (
+    id                    BIGSERIAL PRIMARY KEY,
+    step_no               VARCHAR(64) NOT NULL UNIQUE,
+    auth_id               BIGINT      NOT NULL REFERENCES rework_authorization (id),
+    case_id               BIGINT      NOT NULL REFERENCES rework_case (id),
+    lot_id                BIGINT      NOT NULL REFERENCES lot (id),
+    step_index            INTEGER     NOT NULL,
+    pass_no               INTEGER     NOT NULL,
+    recipe_code           VARCHAR(32) NOT NULL,
+    nominal_remove        NUMERIC(6,2) NOT NULL,
+    resource_no           VARCHAR(64),
+    status                VARCHAR(16) NOT NULL DEFAULT 'PLANNED',
+    reservation_no        VARCHAR(64),
+    start_receipt_no      VARCHAR(80) UNIQUE,
+    started_by            VARCHAR(128),
+    started_at            TIMESTAMPTZ,
+    complete_receipt_no   VARCHAR(80) UNIQUE,
+    completed_by          VARCHAR(128),
+    completed_at          TIMESTAMPTZ,
+    before_thickness      NUMERIC(8,2),
+    measured_thickness    NUMERIC(8,2),
+    actual_remove         NUMERIC(8,2),
+    measurement_no        VARCHAR(64) UNIQUE,
+    measured_by           VARCHAR(128),
+    measured_at           TIMESTAMPTZ,
+    qa_decision           VARCHAR(16),
+    qa_by                 VARCHAR(128),
+    qa_at                 TIMESTAMPTZ,
+    conclusion_no         VARCHAR(64),
+    cancel_reason         VARCHAR(255),
+    cancelled_by          VARCHAR(128),
+    cancelled_at          TIMESTAMPTZ,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    version               BIGINT      NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_rwstep_case ON rework_step (case_id, id);
+CREATE INDEX IF NOT EXISTS idx_rwstep_lot ON rework_step (lot_id, id);
+
+-- 资源预留：预批计划中每个未开工步骤一条；开工->CONSUMED，撤销/终止->RELEASED
+CREATE TABLE IF NOT EXISTS rework_reservation (
+    id               BIGSERIAL PRIMARY KEY,
+    reservation_no   VARCHAR(64) NOT NULL UNIQUE,
+    step_id          BIGINT      REFERENCES rework_step (id),
+    case_id          BIGINT      NOT NULL REFERENCES rework_case (id),
+    lot_id           BIGINT      NOT NULL REFERENCES lot (id),
+    resource_no      VARCHAR(64) NOT NULL,
+    -- HELD / IN_USE / CONSUMED / RELEASED
+    status           VARCHAR(16) NOT NULL DEFAULT 'HELD',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    released_at      TIMESTAMPTZ,
+    release_reason   VARCHAR(255)
+);
+CREATE INDEX IF NOT EXISTS idx_rwres_lot ON rework_reservation (lot_id, id);
+
+-- 质量处置队列：申请即入队；合格放行后 RESOLVED，失败/报废保留 OPEN
+CREATE TABLE IF NOT EXISTS disposition_item (
+    id            BIGSERIAL PRIMARY KEY,
+    dq_no         VARCHAR(64) NOT NULL UNIQUE,
+    lot_id        BIGINT      NOT NULL REFERENCES lot (id),
+    lot_no        VARCHAR(64) NOT NULL,
+    case_no       VARCHAR(64),
+    reason_code   VARCHAR(48) NOT NULL,
+    title         VARCHAR(255) NOT NULL,
+    detail        VARCHAR(2000),
+    -- OPEN / RESOLVED（报废后仍保持 OPEN，等待实物处置；仅放行会 RESOLVED）
+    status        VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+    outcome       VARCHAR(16),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at   TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_dq_status ON disposition_item (status, id);
+CREATE INDEX IF NOT EXISTS idx_dq_lot ON disposition_item (lot_id);
+
+-- 复测接收留痕（同一 measurement_no 重传幂等；独立表保留每次接收报文）
+CREATE TABLE IF NOT EXISTS rework_measurement (
+    id               BIGSERIAL PRIMARY KEY,
+    measurement_no   VARCHAR(64) NOT NULL UNIQUE,
+    step_no          VARCHAR(64) NOT NULL,
+    case_no          VARCHAR(64) NOT NULL,
+    lot_id           BIGINT      NOT NULL,
+    thickness        NUMERIC(8,2) NOT NULL,
+    actual_remove    NUMERIC(8,2),
+    duplicate_of     VARCHAR(64),
+    received_by      VARCHAR(128),
+    received_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
